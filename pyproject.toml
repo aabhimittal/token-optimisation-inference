@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenopt"
+version = "0.1.0"
+description = "Token optimisation toolkit for LLM inference: compress prompts, pack context to a budget, estimate cost, cache responses, and route to the cheapest capable model."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "Abhi Mittal" }]
+keywords = ["llm", "tokens", "cost", "inference", "prompt-compression"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+tiktoken = ["tiktoken>=0.5"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+tokenopt = "tokenopt.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tokenopt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
