@@ -7,20 +7,30 @@ Examples
     tokenopt estimate prompt.txt --model gpt-4o --output-tokens 800
     tokenopt pack docs.txt --query "how do I rotate the API key" --budget 1500
     tokenopt route prompt.txt
+    tokenopt verify prompt.txt --level aggressive
+    tokenopt dedupe retrieved.txt
+    tokenopt prefix query.txt --static system.txt --calls 500
     echo "some prompt" | tokenopt optimize -
+
+Payload goes to stdout and statistics to stderr, so every command pipes
+cleanly into a provider CLI.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
-from tokenopt.budget import pack_context, split_text
+from tokenopt.budget import Chunk, pack_context, split_text
 from tokenopt.compress import CompressionLevel, compress
+from tokenopt.dedup import dedupe_chunks
 from tokenopt.optimizer import optimize
+from tokenopt.prefix import Segment, Volatility, cache_economics, plan_prefix
 from tokenopt.pricing import MODEL_PRICING, estimate_cost
 from tokenopt.router import route
+from tokenopt.safety import safe_compress
 from tokenopt.tokenizer import count_tokens
 
 _LEVELS = {
@@ -95,6 +105,67 @@ def _cmd_route(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    """Compress with a proof that no semantic anchor was lost."""
+    text = _read(args.file)
+    result = safe_compress(text, level=_LEVELS[args.level])
+    print(result.compressed)
+    print(
+        f"\n--- level requested {result.level_requested.name}, "
+        f"used {result.level_used.name}"
+        + (" (downgraded to stay safe)" if result.downgraded else ""),
+        file=sys.stderr,
+    )
+    print(f"--- {result.report.describe()}", file=sys.stderr)
+    print(f"--- tokens saved: {result.tokens_saved}", file=sys.stderr)
+    return 0 if result.report.safe else 1
+
+
+def _cmd_dedupe(args: argparse.Namespace) -> int:
+    text = _read(args.file)
+    # Split on paragraphs, not size-capped windows: a short document would
+    # otherwise collapse into a single chunk with nothing to compare against.
+    chunks = []
+    for para in re.split(r"\n\s*\n", text):
+        if not para.strip():
+            continue
+        if count_tokens(para) > args.chunk_tokens:
+            chunks.extend(split_text(para, max_chunk_tokens=args.chunk_tokens))
+        else:
+            chunks.append(Chunk(para.strip()))
+    result = dedupe_chunks(chunks, threshold=args.threshold)
+    for chunk in result.kept:
+        print(chunk.text)
+        print()
+    print(f"--- {result.describe()}", file=sys.stderr)
+    return 0
+
+
+def _cmd_prefix(args: argparse.Namespace) -> int:
+    """Plan a cache-optimal prompt layout from static/volatile parts."""
+    static_text = Path(args.static).read_text() if args.static else ""
+    volatile_text = _read(args.file)
+    segments = []
+    if static_text:
+        segments.append(Segment(static_text, Volatility.STATIC, "static"))
+    segments.append(Segment(volatile_text, Volatility.VOLATILE, "volatile"))
+
+    plan = plan_prefix(segments, model=args.model)
+    print(plan.render())
+    print("", file=sys.stderr)
+    for line in plan.describe().split("\n"):
+        print(f"--- {line}", file=sys.stderr)
+    econ = cache_economics(plan, calls=args.calls, output_tokens=args.output_tokens)
+    print(
+        f"--- over {args.calls} calls: ${econ.cost_without_cache:.4f} -> "
+        f"${econ.cost_with_cache:.4f} "
+        f"({econ.savings_pct:.1f}% saved; break-even at "
+        f"{econ.break_even_calls or 'never'} calls)",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def _cmd_optimize(args: argparse.Namespace) -> int:
     text = _read(args.file)
     context_chunks = None
@@ -145,6 +216,29 @@ def main(argv=None) -> int:
     p.add_argument("file")
     p.add_argument("--output-tokens", type=int, default=500)
     p.set_defaults(func=_cmd_route)
+
+    p = sub.add_parser(
+        "verify", help="compress with a semantic-anchor safety proof"
+    )
+    p.add_argument("file")
+    p.add_argument("--level", choices=_LEVELS, default="aggressive")
+    p.set_defaults(func=_cmd_verify)
+
+    p = sub.add_parser("dedupe", help="remove near-duplicate passages")
+    p.add_argument("file")
+    p.add_argument("--threshold", type=float, default=0.8)
+    p.add_argument("--chunk-tokens", type=int, default=300)
+    p.set_defaults(func=_cmd_dedupe)
+
+    p = sub.add_parser(
+        "prefix", help="plan a prefix-cache-optimal prompt layout"
+    )
+    p.add_argument("file", help="volatile part (the per-request text)")
+    p.add_argument("--static", help="file holding the stable system prompt")
+    p.add_argument("--model", default="claude-sonnet-4-5")
+    p.add_argument("--calls", type=int, default=100)
+    p.add_argument("--output-tokens", type=int, default=500)
+    p.set_defaults(func=_cmd_prefix)
 
     p = sub.add_parser("optimize", help="full pipeline: compress+pack+route")
     p.add_argument("file")
