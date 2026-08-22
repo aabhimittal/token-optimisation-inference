@@ -140,8 +140,9 @@ def pack_context(
     if preserve_order:
         included_idx.sort()
 
+    included_set = set(included_idx)
     included = [chunks[i] for i in included_idx]
-    excluded = [c for i, c in enumerate(chunks) if i not in set(included_idx)]
+    excluded = [c for i, c in enumerate(chunks) if i not in included_set]
     return PackResult(
         included=included,
         excluded=excluded,
@@ -161,6 +162,9 @@ def split_text(
     Paragraphs are kept whole where possible; oversized paragraphs are split
     on sentence boundaries.
     """
+    if max_chunk_tokens <= 0:
+        raise ValueError("max_chunk_tokens must be positive.")
+
     paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
     chunks: List[Chunk] = []
     buf: List[str] = []
@@ -172,6 +176,36 @@ def split_text(
             chunks.append(Chunk("\n\n".join(buf), source=source))
             buf, buf_tokens = [], 0
 
+    def emit_oversized(fragment: str) -> None:
+        """Force *fragment* under the limit when no natural boundary exists.
+
+        Minified JSON, base64 blobs, and logs without sentence punctuation
+        have no paragraph or sentence breaks at all. Splitting on words, then
+        on raw characters, guarantees termination -- without this a single
+        pathological input yields one chunk that can never fit any budget.
+        """
+        words = fragment.split(" ")
+        wbuf: List[str] = []
+        wtoks = 0
+        for w in words:
+            wt = count_tokens(w)
+            if wt > max_chunk_tokens:
+                if wbuf:
+                    chunks.append(Chunk(" ".join(wbuf), source=source))
+                    wbuf, wtoks = [], 0
+                # Character-level split, sized from the observed token density.
+                span = max(1, int(len(w) * max_chunk_tokens / max(wt, 1)))
+                for start in range(0, len(w), span):
+                    chunks.append(Chunk(w[start : start + span], source=source))
+                continue
+            if wbuf and wtoks + wt > max_chunk_tokens:
+                chunks.append(Chunk(" ".join(wbuf), source=source))
+                wbuf, wtoks = [], 0
+            wbuf.append(w)
+            wtoks += wt
+        if wbuf:
+            chunks.append(Chunk(" ".join(wbuf), source=source))
+
     for para in paragraphs:
         p_tokens = count_tokens(para)
         if p_tokens > max_chunk_tokens:
@@ -181,6 +215,12 @@ def split_text(
             stoks = 0
             for s in sentences:
                 st = count_tokens(s)
+                if st > max_chunk_tokens:
+                    if sbuf:
+                        chunks.append(Chunk(" ".join(sbuf), source=source))
+                        sbuf, stoks = [], 0
+                    emit_oversized(s)
+                    continue
                 if sbuf and stoks + st > max_chunk_tokens:
                     chunks.append(Chunk(" ".join(sbuf), source=source))
                     sbuf, stoks = [], 0

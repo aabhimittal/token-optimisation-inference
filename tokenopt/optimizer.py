@@ -13,8 +13,10 @@ from typing import List, Optional, Sequence
 
 from tokenopt.budget import Chunk, PackResult, pack_context
 from tokenopt.compress import CompressionLevel, CompressionResult, compress
+from tokenopt.dedup import DedupeResult, dedupe_chunks
 from tokenopt.pricing import get_model
 from tokenopt.router import RouteDecision, route
+from tokenopt.safety import SafetyReport, safe_compress
 from tokenopt.tokenizer import count_tokens
 
 
@@ -28,6 +30,9 @@ class OptimizationReport:
     final_tokens: int
     baseline_cost_usd: float
     optimized_cost_usd: float
+    dedupe: Optional[DedupeResult] = None
+    safety: Optional[SafetyReport] = None
+    compression_downgraded: bool = False
 
     @property
     def tokens_saved(self) -> int:
@@ -50,6 +55,14 @@ class OptimizationReport:
             lines.append(
                 "compression passes: " + ", ".join(self.compression.applied)
             )
+        if self.compression_downgraded:
+            lines.append(
+                "compression downgraded to preserve semantic anchors"
+            )
+        if self.safety is not None and not self.safety.safe:
+            lines.append("safety: " + self.safety.describe())
+        if self.dedupe is not None and self.dedupe.dropped:
+            lines.append("dedupe: " + self.dedupe.describe())
         if self.pack is not None:
             lines.append(
                 f"context: kept {len(self.pack.included)}/"
@@ -75,21 +88,42 @@ def optimize(
     baseline_model: str = "claude-sonnet-4-5",
     do_route: bool = True,
     min_tier: Optional[int] = None,
+    dedupe: bool = True,
+    safety_check: bool = True,
 ) -> OptimizationReport:
     """Optimise a prompt (and optional context) for token cost.
 
     The baseline compared against is: the uncompressed prompt, plus *all*
     context chunks, sent to *baseline_model*.
+
+    With ``safety_check`` on (the default), compression is verified to
+    preserve every semantic anchor and automatically downgraded if it would
+    not. With ``dedupe`` on, near-duplicate context chunks are removed before
+    packing, so the budget is not spent re-sending the same passage.
     """
     all_context = list(context_chunks) if context_chunks else []
     original_tokens = count_tokens(prompt) + sum(c.tokens for c in all_context)
 
-    compression = compress(prompt, level=level)
+    safety: Optional[SafetyReport] = None
+    downgraded = False
+    if safety_check:
+        safe = safe_compress(prompt, level=level)
+        compression = safe.result
+        safety = safe.report
+        downgraded = safe.downgraded
+    else:
+        compression = compress(prompt, level=level)
+
+    dedupe_result: Optional[DedupeResult] = None
+    candidates = all_context
+    if all_context and dedupe:
+        dedupe_result = dedupe_chunks(all_context)
+        candidates = dedupe_result.kept
 
     pack: Optional[PackResult] = None
     context_text = ""
-    if all_context:
-        pack = pack_context(all_context, query=prompt, budget=context_budget)
+    if candidates:
+        pack = pack_context(candidates, query=prompt, budget=context_budget)
         context_text = "\n\n".join(c.text for c in pack.included)
 
     final_prompt = (
@@ -121,4 +155,7 @@ def optimize(
         final_tokens=final_tokens,
         baseline_cost_usd=baseline_cost,
         optimized_cost_usd=optimized_cost,
+        dedupe=dedupe_result,
+        safety=safety,
+        compression_downgraded=downgraded,
     )
